@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 import type { Snapshot } from '../core/wallet'
 import { fmtUnits, DUST_DECIMALS } from '../core/wallet'
 import { lookupToken } from '../core/tokens'
+import { fmtUsd } from '../core/prices'
+import { TokenLogo } from './TokenLogo'
 import { siteName } from '../dapp/connections'
 import type { Amount, Ask } from '../dapp/host'
 import type { Nft } from '../core/nfts'
@@ -121,12 +123,19 @@ function AmountRow({ a, priceFor, nft }: { a: Amount; priceFor: (type: string) =
     </div>
   )
   const meta = lookupToken(a.type)
+  // A token no list names: the wallet does not know how many decimals it has, so it shows the count as the chain
+  // holds it and the token's id, and guesses nothing. (An amount read with the wrong decimals is a wrong amount.)
+  if (meta.listed === false) return (
+    <div className="row spread" data-amount="unlisted">
+      <span style={{ fontWeight: 600 }}>{a.value === 1n ? '1 item' : `${a.value.toLocaleString('en-US')} units`}<span className="tiny mono"> · {meta.name} · {a.lane}</span></span>
+    </div>
+  )
   const p = priceFor(a.type)
   const usd = p == null ? null : (Number(a.value) / 10 ** meta.decimals) * p
   return (
-    <div className="row spread">
-      <span style={{ fontWeight: 600 }}>{fmtUnits(a.value, meta.decimals, meta.decimals)} {meta.ticker}<span className="tiny"> · {a.lane}</span></span>
-      <span className="muted">{usd == null ? '' : `$${usd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}</span>
+    <div className="row spread" data-amount={a.type}>
+      <span className="row" style={{ gap: 9, fontWeight: 600 }}><TokenLogo type={a.type} /><span>{fmtUnits(a.value, meta.decimals, meta.decimals)} {meta.ticker}<span className="tiny"> · {a.lane}</span></span></span>
+      <span className="muted">{fmtUsd(usd)}</span>
     </div>
   )
 }

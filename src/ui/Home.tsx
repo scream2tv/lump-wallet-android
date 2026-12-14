@@ -3,8 +3,9 @@ import { WalletSession, type Snapshot, type StartOptions, fmtUnits, NIGHT_TYPE, 
 import { listWallets, noteWalletAddress, type SessionKeys, type Unlocked } from '../core/vault'
 import { Wallets } from './Wallets'
 import { Onboarding } from './Onboarding'
-import { KNOWN, lookupToken } from '../core/tokens'
-import { usePrices } from '../core/prices'
+import { KNOWN, isNamed, lookupToken } from '../core/tokens'
+import { fmtUsd, usePrices } from '../core/prices'
+import { TokenLogo } from './TokenLogo'
 import { Receive } from './Receive'
 import { Send } from './Send'
 import { Settings } from './Settings'
@@ -84,7 +85,7 @@ export function Home({ session, walletId, keys, onSwitch, onAdded, onLock, onRem
 
   // dApp connector: one host per unlocked session; its approval requests queue here and show as a sheet
   const [asks, setAsks] = useState<Array<{ ask: Ask; answer: (ok: boolean) => void }>>([])
-  const host = useMemo(() => new DappHost(session, (ask) => new Promise<boolean>((answer) => setAsks((q) => [...q, { ask, answer }]))), [session])
+  const host = useMemo(() => new DappHost(session, (ask) => new Promise<boolean>((answer) => setAsks((q) => [...q, { ask, answer }])), setToast), [session])
   useEffect(() => attachHost(host), [host])
   const current = asks[0] ?? null
   // the native dApp view covers the wallet UI: hide it while a sheet is up
@@ -99,7 +100,8 @@ export function Home({ session, walletId, keys, onSwitch, onAdded, onLock, onRem
     c.answer(ok); setAsks((q) => q.filter((x) => x !== c))
   }
   const sheet = current ? <Approve ask={current.ask} snap={snap} priceFor={priceFor} nfts={nfts} onAnswer={answer} /> : null
-  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(''), 1700); return () => clearTimeout(t) }, [toast])
+  // a short word goes quickly; a sentence stays long enough to be read
+  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(''), toast.length > 43 ? 5300 : 1700); return () => clearTimeout(t) }, [toast])
   // a long sync should not need a finger on the glass: the screen stays on until it is done
   useEffect(() => { keepAwake(snap.phase === 'syncing') }, [snap.phase])
   useEffect(() => () => keepAwake(false), [])
@@ -119,20 +121,26 @@ export function Home({ session, walletId, keys, onSwitch, onAdded, onLock, onRem
   }, [snap.dustSearch, snap.phase, snap.balances.dustCap])
 
   const bal = lane === 'private' ? snap.balances.shielded : snap.balances.unshielded
-  const rows = [...bal.entries()].filter(([type, v]) => v > 0n && !nftTypes.has(type)).map(([type, v]) => ({ type, v, meta: lookupToken(type) }))
-  if (!rows.some((r) => r.type === NIGHT_TYPE)) rows.unshift({ type: NIGHT_TYPE, v: 0n, meta: KNOWN[NIGHT_TYPE] })
+  // what a transaction of this wallet's that has not settled holds: still the wallet's, shown with the rest and said so
+  const held = lane === 'private' ? snap.balances.booked.shielded : snap.balances.booked.unshielded
+  const rows = [...new Set([...bal.keys(), ...held.keys()])]
+    .map((type) => ({ type, free: bal.get(type) ?? 0n, held: held.get(type) ?? 0n, meta: lookupToken(type) }))
+    .map((r) => ({ ...r, v: r.free + r.held }))
+    // an NFT has its own place; one on its way out (a single unit of a token no list names) is not shown as a coin
+    .filter((r) => r.v > 0n && !nftTypes.has(r.type) && !(r.free === 0n && r.held === 1n && !isNamed(r.type)))
+  if (!rows.some((r) => r.type === NIGHT_TYPE)) rows.unshift({ type: NIGHT_TYPE, free: 0n, held: 0n, v: 0n, meta: KNOWN[NIGHT_TYPE] })
   const usd = (type: string, v: bigint, dec: number) => { const p = priceFor(type); return p == null ? null : Number(v) / 10 ** dec * p }
   // the Cardano tab: NIGHT and ADA on the wallet's Cardano address, priced like the rest
   const cst = energy.st
   const adaUsd = priceFor.key('ADA'), nightUsd = priceFor.key('NIGHT')
   // the number at the top is everything the recovery phrase holds: public, private, and what is on the Cardano address
   const onCardano = energy.held ? Number(energy.held.night) / 1e6 * (nightUsd ?? 0) + Number(energy.held.lovelace) / 1e6 * (adaUsd ?? 0) : 0
-  const total = [...snap.balances.unshielded.entries(), ...snap.balances.shielded.entries()]
+  const total = [...snap.balances.unshielded.entries(), ...snap.balances.shielded.entries(), ...snap.balances.booked.unshielded.entries(), ...snap.balances.booked.shielded.entries()]
     .reduce((acc, [type, v]) => acc + (usd(type, v, lookupToken(type).decimals) ?? 0), 0) + onCardano
   const waiting = energy.down ? 'not answering' : 'checking…'
   const cardanoRows = [
-    { logo: 'NI', name: 'Night', amount: cst ? `${fmtNight(cst.night)} NIGHT · on Cardano` : waiting, usd: cst && nightUsd != null ? Number(cst.night) / 1e6 * nightUsd : null },
-    { logo: 'AD', name: 'ADA', amount: cst ? `${fmtAda(cst.lovelace)} ADA` : waiting, usd: cst && adaUsd != null ? Number(cst.lovelace) / 1e6 * adaUsd : null },
+    { logo: NIGHT_TYPE, name: 'Night', amount: cst ? `${fmtNight(cst.night)} NIGHT · on Cardano` : waiting, usd: cst && nightUsd != null ? Number(cst.night) / 1e6 * nightUsd : null },
+    { logo: ADA_ART_TYPE, name: 'ADA', amount: cst ? `${fmtAda(cst.lovelace)} ADA` : waiting, usd: cst && adaUsd != null ? Number(cst.lovelace) / 1e6 * adaUsd : null },
   ]
 
   const [whole, cents] = total.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).split('.')
@@ -157,7 +165,7 @@ export function Home({ session, walletId, keys, onSwitch, onAdded, onLock, onRem
   if (screen === 'nft' && shownNft) return <>{<NftDetail nft={shownNft} isHidden={hidden.has(shownNft.type)} isPicture={picture?.type === shownNft.type} onPicture={(urls) => setNftPicture(shownNft, urls)} onSend={() => setScreen('nft-send')} onToggleHidden={() => toggleHidden(shownNft.type)} onBack={() => setScreen(openNft?.from === 'nfts' ? 'nfts' : 'home')} onToast={setToast} />}{toastEl}</>
   // a sent NFT leaves the list: the Send flow keeps its own copy of what it is sending and ends on Home
   if (screen === 'nft-send' && openNft) return <>{<NftSend key={openNft.type} session={session} snap={snap} priceFor={priceFor} nft={shownNft} onBack={() => setScreen(shownNft ? 'nft' : 'home')} onToast={setToast} />}{toastEl}</>
-  if (screen === 'activity') return <>{<Activity address={snap.unshieldedAddress} cardano={cardanoAddress} start={lane} priceFor={priceFor} onBack={back} onToast={setToast} />}{toastEl}</>
+  if (screen === 'activity') return <>{<Activity address={snap.unshieldedAddress} cardano={cardanoAddress} session={session} start={lane} priceFor={priceFor} onBack={back} onToast={setToast} />}{toastEl}</>
   if (screen === 'apps') return <>{<Apps onBack={back} onToast={setToast} />}{toastEl}</>
   if (screen === 'settings') return <>{<Settings session={session} snap={snap} walletId={walletId} walletName={walletName} onRenamed={() => setWallets(listWallets())} onBack={back} onLock={onLock} onRemoved={onRemoved} onRescan={async () => { setScreen('home'); await onRescan() }} onToast={setToast} />}{toastEl}</>
 
@@ -216,7 +224,7 @@ export function Home({ session, walletId, keys, onSwitch, onAdded, onLock, onRem
           <div className="list" data-cardano-rows>
             {cardanoRows.map((r) => (
               <div className="token" key={r.name}>
-                <div className="logo">{r.logo}</div>
+                <TokenLogo type={r.logo} />
                 <div className="grow">
                   <div className="name">{r.name}</div>
                   <div className="tiny mono">{r.amount}</div>
@@ -233,14 +241,16 @@ export function Home({ session, walletId, keys, onSwitch, onAdded, onLock, onRem
         {rows.map((r) => {
           const u = usd(r.type, r.v, r.meta.decimals)
           return (
-            <div className="token" key={r.type}>
-              <div className="logo">{r.meta.ticker.slice(0, 2)}</div>
+            <div className="token" key={r.type} data-token={r.type}>
+              <TokenLogo type={r.type} />
               <div className="grow">
-                <div className={/^[0-9a-f]{6}/.test(r.meta.name) ? 'name mono' : 'name'}>{r.meta.name}</div>
+                <div className={r.meta.listed === false ? 'name mono' : 'name'}>{r.meta.name}</div>
                 {/* one unit of a token nobody knows is an item the wallet could not identify, not "0" of a coin */}
-                <div className="tiny mono">{r.v === 1n && !KNOWN[r.type] ? '1 item · not identified' : `${fmtUnits(r.v, r.meta.decimals)} ${r.meta.ticker}`}</div>
+                {/* a token no list names: its count as the chain holds it, since nobody says where its decimal point is */}
+                <div className="tiny mono">{r.v === 1n && !isNamed(r.type) ? '1 item · not identified' : r.meta.listed === false ? `${r.v.toLocaleString('en-US')} units` : `${fmtUnits(r.v, r.meta.decimals)} ${r.meta.ticker}`}</div>
+                {r.held > 0n && <div className="tiny" data-held>{r.free === 0n ? 'in a pending transaction' : `${r.meta.listed === false ? r.held.toLocaleString('en-US') : fmtUnits(r.held, r.meta.decimals)} in a pending transaction`}</div>}
               </div>
-              <div className={u == null ? 'tiny' : 'num'} style={{ fontWeight: 600 }}>{u == null ? '—' : `$${u.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}</div>
+              <div className={u == null ? 'tiny' : 'num'} style={{ fontWeight: 600 }}>{u == null ? '—' : fmtUsd(u)}</div>
             </div>
           )
         })}
@@ -308,6 +318,8 @@ function searchPct(snap: Snapshot) {
   return Math.min(100, Number((done * 1000n) / (p.highest - from)) / 10)
 }
 
+/** the ADA on the Cardano tab wears the picture of bridged ADA: this is that token's type, used here for the picture only */
+const ADA_ART_TYPE = '1bd4af4a6dd268f92cbcd7fb4ed73eedccbe49d3ad191649f9bcd92999e2648c'
 const fmtClock = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
 
 // DUST can be backed by NIGHT held here or by registered NIGHT still on Cardano, so only quote a number when it is here

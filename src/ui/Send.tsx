@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from 'react'
 import { WalletSession, type Snapshot, fmtUnits, DUST_DECIMALS } from '../core/wallet'
 import { lookupToken } from '../core/tokens'
 import { parseAddress, parseAmount, sendErrorMessage, type ParsedAddress, type SendPhase } from '../core/send'
-import type { PriceFor } from '../core/prices'
+import { fmtUsd, type PriceFor } from '../core/prices'
+import { TokenLogo } from './TokenLogo'
 import { Header } from './Header'
 import { copyText, pasteText } from './copy'
 import { Scan } from './Scan'
@@ -51,7 +52,6 @@ export function Send({ session, snap, priceFor, onBack, onToast, nft, skip, onFe
   const amount = nft ? 1n : meta ? parseAmount(amountText, meta.decimals) : null
   const tooMuch = !!(row && amount && amount > row.v)
   const usd = (type: string, v: bigint, dec: number) => { const p = priceFor(type); return p == null ? null : Number(v) / 10 ** dec * p }
-  const fmtUsd = (n: number | null) => (n == null ? '' : `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`)
   const readyIn = snap.readyForTxAt ? Math.max(0, Math.ceil((snap.readyForTxAt - Date.now()) / 1000)) : null
   const canSend = snap.phase === 'ready' && readyIn === 0
   // a wallet with no fee energy cannot send anything: said up front, with the way out, not as a failed estimate
@@ -105,7 +105,7 @@ export function Send({ session, snap, priceFor, onBack, onToast, nft, skip, onFe
             const m = lookupToken(r.type)
             return (
               <button className="token" key={r.lane + r.type} style={{ width: '100%', textAlign: 'left' }} onClick={() => { setRow(r); setStep('to') }}>
-                <div className="logo">{m.ticker.slice(0, 2)}</div>
+                <TokenLogo type={r.type} />
                 <div className="grow">
                   <div style={{ fontWeight: 600 }}>{m.name} <span className="tiny">· {r.lane}</span></div>
                   <div className="tiny">{fmtUnits(r.v, m.decimals)} {m.ticker}</div>

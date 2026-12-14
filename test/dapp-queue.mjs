@@ -164,8 +164,9 @@ try {
     const t1 = Date.now()
     out.neither = await sendSettled(never(), async () => null, 300, 50).then(() => 'RESOLVED', (e) => (e instanceof NotConfirmedYet ? 'not-confirmed' : `other: ${e}`))
     out.neitherMs = Date.now() - t1
-    // the node refuses: that error, unchanged
-    out.refused = await sendSettled(Promise.reject(new Error('refused')), async () => null, 2000, 50).then(() => 'RESOLVED', (e) => e.message)
+    // the node refuses (the SDK's error, as its own classifier reads a refusal): that error, unchanged, at once.
+    // A failure that proves nothing is another matter: test/send-ends.mjs.
+    out.refused = await sendSettled(Promise.reject({ _tag: 'SubmissionError', message: 'refused', cause: { _tag: 'TransactionInvalidError', message: 'Transaction is invalid and was rejected by the node' } }), async () => null, 2000, 50).then(() => 'RESOLVED', (e) => e.message)
     // a look at the sync that fails is a look that saw nothing
     let bad = 0
     out.badLook = await sendSettled(never(), async () => { if (++bad < 3) throw new Error('storage'); return 'by-sync' }, 5000, 50)

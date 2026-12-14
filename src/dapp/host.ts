@@ -8,8 +8,9 @@ import { parseAddress } from '../core/send'
 import { addConnection, isConnected } from './connections'
 import { dec, enc, fromB64, fromHex, toHex } from './codec'
 import { proverPost } from '../core/prover'
-import { addDappEntry, describePays, type DappNote } from './log'
-import { NotConfirmedYet } from '../core/sendWait'
+import { addDappEntry, describePays, markDappEntry, type DappNote } from './log'
+import { NotConfirmedYet, sendFailureText } from '../core/sendWait'
+import { awaitTxFacts } from '../core/txLookup'
 import { deficits, ownClaims, refusal, type Amount, type Lane } from './guard'
 
 export type { Amount, Lane } from './guard'
@@ -60,7 +61,8 @@ export class DappHost {
   private sending = new Map<string, { origin: string; done: Promise<null> }>()
   private queue: Promise<unknown> = Promise.resolve()
 
-  constructor(private session: WalletSession, private ask: (a: Ask) => Promise<boolean>) {}
+  /** `tell`: a line for the person, about something that happened after the site was answered (a transaction's end) */
+  constructor(private session: WalletSession, private ask: (a: Ask) => Promise<boolean>, private tell: (message: string) => void = () => {}) {}
 
   /** One wire message in, one wire message out (see provider.js). Never throws. */
   async handleRaw(origin: string, raw: string): Promise<string> {
@@ -327,26 +329,54 @@ export class DappHost {
 
   /** The send itself (see submit): never inside the approval line, and never twice at once for one transaction. */
   private async send(bytes: Uint8Array, hex: string, note?: DappNote): Promise<null> {
+    let hash: string | null = null
+    try { hash = String(ledger.Transaction.deserialize('signature', 'proof', 'binding', bytes).transactionHash()).toLowerCase() } catch { /* not bytes the ledger reads: nothing to follow */ }
+    if (hash && !/^[0-9a-f]{64}$/.test(hash)) hash = null
     // the wallet's own record of what it sent for a site (Activity shows it)
-    const sent = () => {
+    const sent = (confirmed: boolean) => {
       this.approved.delete(hex)
-      if (note) addDappEntry(note, undefined, this.session.walletId)
+      if (note) addDappEntry({ ...note, ...(hash ? { hash } : {}) }, undefined, this.session.walletId)
+      if (hash) void this.follow(hash, confirmed, !!note)
     }
     try {
       await this.session.submitSealed(bytes)
     } catch (e: any) {
       if (e instanceof NotConfirmedYet) {
         // handed to the network and not seen in a block yet: it counts as sent, and the site is told exactly that
-        sent()
+        sent(false)
         throw new ApiError('InternalError', e.message)
       }
-      // refused: what it booked was released with the refusal; an approval past its time goes with it
+      // Refused: no block holds it, and what it booked was released with the refusal. The site hears the node's own
+      // words (its error number tells a site what to do next); an approval past its time goes with it.
       const kept = this.approved.get(hex)
       if (kept && kept.until <= Date.now()) this.approved.delete(hex)
-      throw new ApiError('InvalidRequest', shortReason(e))
+      throw new ApiError('InvalidRequest', sendFailureText(e, 237))
     }
-    sent()
+    sent(true)
     return null
+  }
+
+  /**
+   * How a transaction the wallet sent for a site ended, read from the chain after the site was answered.
+   * The site's answer does not wait for this and is not changed by it: "sent" stays "sent" (a site reads a
+   * transaction's result from the chain itself, and builds its next step on that). This is for the PERSON: a
+   * transaction can be in a block with its main part failed there (a mint that lost the race for its item), and then
+   * only the network fee was paid. The wallet's record says so, and so does a line on screen.
+   */
+  private async follow(hash: string, confirmed: boolean, noted: boolean) {
+    try {
+      // one that is confirmed shows up within a block or two; one that is not gets a few minutes
+      const facts = await awaitTxFacts(loadEndpoints().indexerUrl, hash, confirmed ? 5 : 19, confirmed ? 4_300 : 9_700)
+      const id = this.session.walletId
+      if (!facts) { if (!confirmed && noted) markDappEntry(hash, 'unconfirmed', id); return }
+      if (facts.status === 'PARTIAL_SUCCESS') {
+        if (noted) markDappEntry(hash, 'partial', id)
+        this.tell('That transaction did not complete on chain. Only the network fee was paid.')
+      } else if (facts.status === 'FAILURE') {
+        if (noted) markDappEntry(hash, 'failed', id)
+        this.tell('That transaction failed on chain.')
+      }
+    } catch { /* a nicety: the chain's own record is in Activity either way */ }
   }
 
   // ---- circuit key blobs: content-addressed (sha256 hex), uploaded in pieces ----

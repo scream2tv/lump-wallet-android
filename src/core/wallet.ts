@@ -21,7 +21,8 @@ import { FIRST } from './scope'
 import { clearBirthday, dustStateBefore, fetchBootstrap, fetchBootstrapDays, graft, graftDust, graftDustState, loadBirthday, pickDay, type Bootstrap } from './bootstrap'
 import { dustSearching, mustReplayDust, noteReplayDust, readDustSearch, writeDustSearch } from './dustNotes'
 import { energyState } from './energy'
-import { NotConfirmedYet, sendSettled } from './sendWait'
+import { NotConfirmedYet, SEND_LIMIT_MS, SendRefused, sendFailureText, sendSettled } from './sendWait'
+import { txFacts } from './txLookup'
 import { ownClaims, refusal, type VerifyingKey } from '../dapp/guard'
 import type { ParsedAddress, SendPhase } from './send'
 import { provingService } from './prover'
@@ -85,6 +86,12 @@ export type Snapshot = {
     dustCap: bigint
     /** when the slowest DUST source reaches its cap (ms epoch), null when nothing generates */
     dustFullAt: number | null
+    /**
+     * Coins a transaction of this wallet's that has not settled holds, by token type: still the wallet's, not
+     * spendable until that transaction is in a block (the part it does not spend comes back as change) or is given
+     * up. `unshielded` and `shielded` above are what can be spent now, and do not count these.
+     */
+    booked: { unshielded: Map<string, bigint>; shielded: Map<string, bigint> }
   }
 }
 
@@ -184,7 +191,7 @@ export class WalletSession {
     this.snap = {
       phase: 'starting', startedAt: Date.now(), startMode: null, resumedFrom: null, dustGrafted: false, dustSearch: null, dustMissing: false, handoff: { receivedAt: null, sharedAt: null, shareError: null }, readyForTxAt: null, tradeReady: false, shielded: null, dust: null,
       unshieldedAddress: '', shieldedAddress: '', dustAddress: '',
-      balances: { unshielded: new Map(), shielded: new Map(), dust: 0n, dustCap: 0n, dustFullAt: null },
+      balances: { unshielded: new Map(), shielded: new Map(), dust: 0n, dustCap: 0n, dustFullAt: null, booked: { unshielded: new Map(), shielded: new Map() } },
     }
   }
 
@@ -714,11 +721,39 @@ export class WalletSession {
         unshieldedAddress: encodeAddress(s.unshielded?.address) || this.snap.unshieldedAddress,
         shieldedAddress: encodeAddress(s.shielded?.address) || this.snap.shieldedAddress,
         dustAddress: encodeAddress(s.dust?.address) || this.snap.dustAddress,
-        balances: { unshielded: toMap(s.unshielded?.balances), shielded: toMap(s.shielded?.balances), dust, dustCap, dustFullAt },
+        balances: { unshielded: toMap(s.unshielded?.balances), shielded: toMap(s.shielded?.balances), dust, dustCap, dustFullAt, booked: this.booked(s) },
       })
     } catch (e: any) {
       console.warn('state mapping', e?.message ?? e)
     }
+  }
+
+  /**
+   * What unsettled transactions of this wallet hold, by token type (see Snapshot.balances.booked).
+   * Public lane: the SDK's pending coins. Private lane: its reserved coins (its "pending" coins there are coins the
+   * wallet expects to RECEIVE, which are not the wallet's yet and are not counted).
+   * The same maps are handed out again while nothing changed, so screens that depend on them do not redraw each second.
+   */
+  private bookedLast: { key: string; value: { unshielded: Map<string, bigint>; shielded: Map<string, bigint> } } = { key: '', value: { unshielded: new Map(), shielded: new Map() } }
+  private booked(s: any): { unshielded: Map<string, bigint>; shielded: Map<string, bigint> } {
+    const sum = (coins: unknown, pick: (c: any) => any): Map<string, bigint> => {
+      const out = new Map<string, bigint>()
+      try {
+        for (const c of Array.isArray(coins) ? coins : []) {
+          const coin = pick(c)
+          const type = String(coin?.type ?? coin?.tokenType ?? '').toLowerCase()
+          if (!/^[0-9a-f]{64}$/.test(type)) continue
+          out.set(type, (out.get(type) ?? 0n) + BigInt(coin.value))
+        }
+      } catch { /* a shape this build does not know: nothing is shown as booked */ }
+      return out
+    }
+    let unshielded = new Map<string, bigint>(), shielded = new Map<string, bigint>()
+    try { unshielded = sum(s.unshielded?.pendingCoins, (c) => c?.utxo ?? c) } catch {}
+    try { shielded = sum(s.shielded?.reservedCoins, (c) => c?.coin ?? c) } catch {}
+    const key = [...unshielded].map(([t, v]) => `u${t}${v}`).sort().join() + '|' + [...shielded].map(([t, v]) => `s${t}${v}`).sort().join()
+    if (key !== this.bookedLast.key) this.bookedLast = { key, value: { unshielded, shielded } }
+    return this.bookedLast.value
   }
 
   /** Persist the three sub-wallet states and the transaction history (encrypted). Cheap to call often; skips while a save is in flight. */
@@ -852,21 +887,23 @@ export class WalletSession {
     const sendPart = async (part: bigint): Promise<{ id: string } | { refused: true }> => {
       onPhase('building')
       const recipe = await f.transferTransaction([this.transfer(tokenType, part, to)], { ttl: new Date(Date.now() + 30 * 60_000), payFees: true })
+      let tx: Awaited<ReturnType<WalletFacade['finalizeRecipe']>>
       try {
         const signed = await f.signRecipe(recipe, this.sign)
         onPhase('proving')
-        const tx = await f.finalizeRecipe(signed)
+        tx = await f.finalizeRecipe(signed)
         // the finished transaction, asked the node's own question: one it would refuse is never sent
         if (!this.fits(tx as never, true)) { await f.revert(recipe).catch(() => {}); return { refused: true } }
         onPhase('submitting')
         if (dry) { await f.revert(recipe).catch(() => {}); return { id: `dry-run-${part}` } }
-        const id: string = await f.submitTransaction(tx)
-        void this.save()
-        return { id }
       } catch (e) {
+        // nothing has been sent: what the recipe booked is free again
         await f.revert(recipe).catch(() => {})
         throw e
       }
+      // From here the transaction may be in a block whatever is heard back, so nothing is reverted by hand any more
+      // (submitAndSettle: a refusal releases what was booked, anything else leaves it for sync to settle).
+      return { id: await this.submitAndSettle(f, tx) }
     }
     const ids = await sendInParts({
       amount,
@@ -1067,22 +1104,70 @@ export class WalletSession {
   async submitSealed(bytes: Uint8Array): Promise<string> {
     const f = this.facade
     if (!f) throw new Error('wallet not running')
-    const tx = f.adoptTransaction(bytes, 'Finalized')
-    // what the sync has recorded for this transaction: the SDK's own lookup (it knows the hash a block gave it)
-    const landed = async (): Promise<string | null> => {
+    return this.submitAndSettle(f, f.adoptTransaction(bytes, 'Finalized'))
+  }
+
+  /**
+   * Hands a finished transaction to the network and waits for its end (core/sendWait.ts). Resolves with its id once
+   * the node reports it final, or once the transaction is found in a block: in this wallet's own sync, or on the
+   * indexer by its hash (the look that still works while the wallet's own connections are being made again).
+   * Rejects with
+   *   SendRefused      the node turned it away, or it never left the device. No block holds it; the SDK has released
+   *                    what it booked. The message carries the node's own words.
+   *   NotConfirmedYet  it was handed over and is in no block yet. It may still land, so NOTHING is released here:
+   *                    sync, or the transaction's own time limit, settles what it booked.
+   * Nothing is reverted by hand in either case. Releasing the coins of a transaction that is in a block would offer
+   * them again, and a failure to hear back says nothing about the transaction (2026-12-02: "failed" 17 s after the
+   * block).
+   */
+  /** how long a send is followed, and how often it is looked for (the tests shorten both) */
+  sendLimit = { ms: SEND_LIMIT_MS, every: 3_000 }
+
+  private async submitAndSettle(f: WalletFacade, tx: Parameters<WalletFacade['submitTransaction']>[0]): Promise<string> {
+    let hash: string | null = null
+    try { hash = this.hashOf(tx) } catch { /* no hash: the wallet's own sync is the only look */ }
+    const landed = async (deep: boolean): Promise<string | null> => {
+      // what the sync has recorded for this transaction: the SDK's own lookup (it knows the hash a block gave it)
       const look = (f as any).finalizedEntryFor
-      if (typeof look !== 'function') return null
-      const entry = look.call(f, tx, await f.getAllFromTxHistory())
-      return entry ? String(entry.hash ?? 'landed') : null
+      if (typeof look === 'function') {
+        try {
+          const entry = look.call(f, tx, await f.getAllFromTxHistory())
+          if (entry) return String(entry.hash ?? 'landed')
+        } catch { /* a look that fails saw nothing */ }
+      }
+      if (deep && hash) {
+        const facts = await txFacts(loadEndpoints().indexerUrl, hash, 7_000)
+        if (facts && facts.height != null) return facts.hash
+      }
+      return null
     }
     try {
-      const id: string = await sendSettled(f.submitTransaction(tx), landed)
+      const id: string = await sendSettled(f.submitTransaction(tx), landed, this.sendLimit.ms, this.sendLimit.every)
       void this.save()
       return id
     } catch (e) {
-      if (!(e instanceof NotConfirmedYet)) await f.revert(tx).catch(() => {})
-      throw e
+      if (e instanceof NotConfirmedYet) throw e
+      // A node refuses a transaction a block already holds the same way it refuses one it never saw: one more look
+      // before this is called a refusal.
+      const id = await landed(true).catch(() => null)
+      if (id) { void this.save(); return id }
+      throw new SendRefused(sendFailureText(e))
     }
+  }
+
+  /** The hash a block gives this transaction: worked out from the transaction itself, the same on the indexer. */
+  private hashOf(tx: unknown): string | null {
+    const t = tx as { transactionHash?: () => unknown; serialize?: () => Uint8Array; transaction?: unknown }
+    for (const x of [t, t?.transaction as typeof t]) {
+      if (x && typeof x.transactionHash === 'function') { const h = String(x.transactionHash()).toLowerCase(); if (/^[0-9a-f]{64}$/.test(h)) return h }
+    }
+    for (const x of [t, t?.transaction as typeof t]) {
+      if (x && typeof x.serialize === 'function') {
+        const h = String(ledger.Transaction.deserialize('signature', 'proof', 'binding', x.serialize()).transactionHash()).toLowerCase()
+        if (/^[0-9a-f]{64}$/.test(h)) return h
+      }
+    }
+    return null
   }
 
   /** A transaction this wallet balanced for a dApp that will not be submitted: release the coins it reserved. */

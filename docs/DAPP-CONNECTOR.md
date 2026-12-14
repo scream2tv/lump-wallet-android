@@ -50,6 +50,17 @@ One message is worth knowing. When a transaction was sent but neither the node n
 confirmed it within 90 seconds, `submitTransaction` rejects with `InternalError` and a message containing
 "not confirmed it yet". The transaction may still land: treat it as pending, not failed.
 
+A send the node turned away rejects with `InvalidRequest`, and the message carries the node's own words (for
+example `Transaction submission error: 1010: Invalid Transaction: Custom error: 170`). Only a failure that proves
+the transaction is in no block is reported that way. Any other failed send (a dropped connection, an answer that
+never came) says nothing about the transaction, so the wallet looks for it, in its own sync and on the indexer by
+the transaction's hash, and answers with the identifier once a block holds it, or with "not confirmed it yet".
+
+`submitTransaction` resolving means the transaction is in a block. It does not mean every part of it took effect:
+a transaction can land with only its fee paid (the chain's record of it then says `PARTIAL_SUCCESS`). Read the
+transaction's result from the chain where that matters. The wallet tells the user, and its Activity screen shows
+such a transaction as not completed.
+
 ## Limits
 
 - **Do not put the wallet's coins into a transaction yourself.** A transaction handed to

@@ -129,6 +129,10 @@ input:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px
 .token .name { font-weight: 600; color: var(--fg-hi); }
 .token .name.mono { font-weight: 500; font-size: 13.5px; color: var(--fg); }
 .logo { width: 37px; height: 37px; flex: none; border-radius: 50%; background: var(--bg-3); border: 1px solid var(--line-2); display: grid; place-items: center; font-weight: 600; font-size: 12px; letter-spacing: .02em; color: var(--fg-2); }
+/* a token's picture, and the small square picture of an NFT in a list */
+img.logo.pic { object-fit: cover; display: block; }
+.logo.thumb { border-radius: var(--radius-s); font-size: 15px; color: var(--fg-3); }
+img.logo.thumb { object-fit: cover; display: block; }
 img.logo.site { border-radius: var(--radius-s); border-color: var(--line-2); background: #000; object-fit: cover; display: block; }
 .logo.brand { border-radius: var(--radius-s); background: linear-gradient(147deg, var(--accent-2), var(--accent) 43%, #1226b8); border-color: transparent; color: #fff; font-size: 14px; }
 

@@ -83,7 +83,21 @@ export const LISTED: ReadonlyArray<{ contract: string; checked: boolean }> = [
   { contract: '58891eeb312deb120f30b210610a44eabc773f595ad7f8114433d61e25bf2655', checked: true },
 ]
 const listedSet = new Set(LISTED.map((l) => l.contract))
-export const isChecked = (contract: string) => LISTED.some((l) => l.contract === contract && l.checked)
+
+/**
+ * Collections matched to their project whose items PROVE where they come from: an item's token type follows
+ * from the contract's address and the item's number (stationItemType), so the wallet can tell without reading
+ * anything whether such a contract issued a token. They are looked at like the collections a market trades (a name
+ * only on that proof), whether or not a market lists them yet, and their state is fetched only for a wallet that
+ * holds one of their items.
+ */
+export const PROVEN: ReadonlyArray<string> = [
+  // Station 4
+  'b515ac6fd2df6f8a5dd546296073c7d494aea6384cb87e28da2b45dee6fb38bc',
+  // Mepe World
+  '489832b692ac2764ab5ad8e8d3e12b828454ef7d59b8a23c2e2440e3ad4b348e',
+]
+export const isChecked = (contract: string) => LISTED.some((l) => l.contract === contract && l.checked) || PROVEN.includes(contract)
 
 const HEX64 = /^[0-9a-f]{64}$/
 /** widths of the twelve values of a record */
@@ -260,6 +274,66 @@ export function registeredCollections(stateHex: string): string[] {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
+/** the item types a contract address gives (stationItemType), worked out once per contract and session */
+const issuedTypes = new Map<string, Set<string>>()
+/**
+ * PROOF that `col`'s contract issued the token: it holds a record for it, and the token's type follows from the
+ * contract's address, by the item's number (stationItemType) or by the asset it stands for (a wrapped NFT).
+ */
+function provesIssued(col: Collection, type: string): boolean {
+  if (!col.records.has(type)) return false
+  if (originOf(col, type)) return true
+  return issuedBy(col.contract).has(type)
+}
+/** Every item type a contract's address gives. Worked out on the device: nothing is read from anywhere. */
+function issuedBy(contract: string): Set<string> {
+  let set = issuedTypes.get(contract)
+  if (!set) {
+    set = new Set()
+    try { for (let i = 0; i < MAX_ITEM_NUMBER; i++) set.add(stationItemType(contract, i)) } catch { /* no proof to be had */ }
+    issuedTypes.set(contract, set)
+    if (issuedTypes.size > 23) issuedTypes.delete(issuedTypes.keys().next().value as string)
+  }
+  return set
+}
+
+// ---- what a look at a contract's state taught, so the state is not fetched again for nothing ----
+// A collection that names a token only on proof (a market's, or one of PROVEN) is worth fetching only when it can
+// prove one of the tokens in question. Whether it can is known beforehand for all but two kinds of contract: one
+// whose state the wallet cannot read as a collection at all (fetched again after a week: one such state on mainnet is
+// 5.5 MB), and one of wrapped NFTs, whose proof lies in its state (always fetched). Until 2026-12-14 every such
+// contract was fetched on every pass for as long as the wallet held any single item nobody could name.
+const COLINFO_KEY = 'lump.nft.colinfo.v1', REGISTER_KEY = 'lump.nft.register.v1'
+const READABLE_MS = 24 * 3_600_000, UNREADABLE_MS = 7 * 24 * 3_600_000, REGISTER_MS = 6 * 3_600_000
+type ColInfo = { at: number; readable: boolean; wrapped: boolean }
+function worthFetching(contract: string, types: string[]): boolean {
+  const info = readJson<Record<string, ColInfo>>(COLINFO_KEY, {})[contract]
+  // a collection on the PROVEN list is known to be a plain collection of items; any other is looked at once to find out
+  const known: ColInfo | null = info && Date.now() - info.at < (info.readable ? READABLE_MS : UNREADABLE_MS) ? info : PROVEN.includes(contract) ? { at: 0, readable: true, wrapped: false } : null
+  if (!known) return true
+  if (!known.readable) return false
+  if (known.wrapped) return true
+  const set = issuedBy(contract)
+  return types.some((t) => set.has(t))
+}
+function noteFetched(contract: string, col: Collection | null) {
+  const all = readJson<Record<string, ColInfo>>(COLINFO_KEY, {})
+  all[contract] = { at: Date.now(), readable: !!col, wrapped: !!col?.origins }
+  writeJson(COLINFO_KEY, Object.fromEntries(Object.entries(all).filter(([c, i]) => HEX64.test(c) && i && Date.now() - i.at < UNREADABLE_MS).slice(-60)))
+}
+/** The collections a market trades, from its register: asked of the node at most every six hours. Null: no answer. */
+async function registerOf(market: string, node: { get(contract: string): Promise<string | null> }): Promise<string[] | null> {
+  const all = readJson<Record<string, { at: number; contracts: string[] }>>(REGISTER_KEY, {})
+  const had = all[market]
+  if (had && Array.isArray(had.contracts) && Date.now() - had.at < REGISTER_MS) return had.contracts.filter((c) => HEX64.test(c))
+  const state = await node.get(market)
+  if (state === null) return had && Array.isArray(had.contracts) ? had.contracts.filter((c) => HEX64.test(c)) : null
+  const contracts = registeredCollections(state).slice(0, MAX_REGISTERED)
+  all[market] = { at: Date.now(), contracts }
+  writeJson(REGISTER_KEY, all)
+  return contracts
+}
+
 /**
  * The contracts a transaction called to bring a token into being, from the indexer: called to MINT (or deployed:
  * some collections mint in their deploy), or called to WRAP (an operator issuing the token of an NFT held on another
@@ -354,7 +428,42 @@ export function setHidden(type: string, hidden: boolean) {
   if (hidden) s.add(type); else s.delete(type)
   writeJson(HIDDEN_KEY, [...s])
 }
-export function forgetNfts() { for (const k of [MEMO_KEY, CACHE_KEY, HIDDEN_KEY, MISS_KEY, ...OLD_KEYS]) { try { localStorage.removeItem(k) } catch {} } }
+export function forgetNfts() { for (const k of [MEMO_KEY, CACHE_KEY, HIDDEN_KEY, MISS_KEY, SEEN_KEY, UNNAMED_KEY, COLINFO_KEY, REGISTER_KEY, ...OLD_KEYS]) { try { localStorage.removeItem(k) } catch {} } }
+
+// ---- every NFT the wallet has been able to name, kept after the NFT has left ----
+// Activity says what came and went, and an NFT that was sold or sent on is no longer in the list above. So whatever a
+// contract was ALLOWED to name (the same rules as for the NFTs held: a listed collection, the token's own mint, or the
+// proof that the contract issued it) is remembered here by token type: name, collection, picture. Public facts only.
+const SEEN_KEY = 'lump.nft.seen.v1', UNNAMED_KEY = 'lump.nft.unnamed.v1'
+const SEEN_KEEP = 700
+export type SeenNft = { name: string; collection: string; contract: string; image?: string }
+let seen: Map<string, SeenNft> | null = null
+const seenMap = (): Map<string, SeenNft> => {
+  if (!seen) {
+    const v = readJson<Record<string, SeenNft>>(SEEN_KEY, {})
+    seen = new Map(Object.entries(v && typeof v === 'object' ? v : {}).filter(([t, n]) => HEX64.test(t) && n && typeof n.name === 'string' && HEX64.test(String(n.contract))))
+  }
+  return seen
+}
+const seenListeners = new Set<() => void>()
+/** told whenever an NFT was named for the first time, or named anew (a reveal) */
+export const onSeenNfts = (fn: () => void) => { seenListeners.add(fn); return () => { seenListeners.delete(fn) } }
+let seenDirty = false
+function noteSeen(type: string, n: SeenNft) {
+  const m = seenMap(), old = m.get(type)
+  if (old && old.name === n.name && old.collection === n.collection && old.contract === n.contract && old.image === n.image) return
+  m.delete(type); m.set(type, n)
+  while (m.size > SEEN_KEEP) m.delete(m.keys().next().value as string)
+  seenDirty = true
+}
+function flushSeen() {
+  if (!seenDirty) return
+  seenDirty = false
+  writeJson(SEEN_KEY, Object.fromEntries(seenMap()))
+  seenListeners.forEach((fn) => { try { fn() } catch {} })
+}
+/** The name and picture the wallet knows for a token type that is or was an NFT, or undefined. */
+export const seenNft = (type: string): SeenNft | undefined => seenMap().get(type.toLowerCase())
 
 /** Token types held in exactly one unit that are not a known coin: the only ones that can be NFTs. */
 export function candidates(unshielded: Map<string, bigint>, shielded: Map<string, bigint>): Array<{ type: string; lane: Lane }> {
@@ -398,21 +507,14 @@ export async function resolveNfts(net: { nodeWs: string; indexerUrl: string }, h
     delete misses[h.type]
     const origin = originOf(col, h.type)
     out.push({ type: h.type, lane: h.lane, contract: col.contract, collection: col.name, name: r.name || 'Untitled', symbol: r.symbol, description: r.description, image: r.image, mediaType: r.mediaType, listed: listedSet.has(col.contract), ...(origin ? { origin } : {}) })
+    noteSeen(h.type, { name: r.name || 'Untitled', collection: col.name, contract: col.contract, ...(r.image ? { image: r.image } : {}) })
     return true
   }
   let more = false
   // PROOF that a contract issued a token: the token's type follows from the contract's address and the item's number
   // (stationItemType). Nobody can make another contract's address give the same type, so a contract that passes may
   // name the token however the wallet came across it: bought on a market, sent by a friend, or minted beside it.
-  const issued = new Map<string, Set<string>>()
-  const proves = (col: Collection, type: string): boolean => {
-    if (opts.proofs === false || !col.records.has(type)) return false
-    // a wrapped NFT: the contract says which asset the token stands for, and the type follows from that name
-    if (originOf(col, type)) return true
-    let set = issued.get(col.contract)
-    if (!set) { set = new Set(); try { for (let i = 0; i < MAX_ITEM_NUMBER; i++) set.add(stationItemType(col.contract, i)) } catch { /* no proof to be had */ } issued.set(col.contract, set) }
-    return set.has(type)
-  }
+  const proves = (col: Collection, type: string): boolean => opts.proofs !== false && provesIssued(col, type)
   try {
     let open = [...held]
     // 1. the listed collections, 2. remembered contracts.
@@ -428,13 +530,16 @@ export async function resolveNfts(net: { nodeWs: string; indexerUrl: string }, h
       const any = lists && listedSet.has(contract)
       if (col) open = open.filter((h) => !((any || memo[h.type] === contract || proves(col, h.type)) && claim(h, col)))
     }
-    // 3. the collections a known market trades (its register), for an item bought there: accepted on proof only
-    for (const market of open.length > 0 && opts.proofs !== false && lists ? MARKETS : []) {
-      const state = read.size < MAX_CONTRACTS ? await node.get(market) : null
-      for (const contract of state ? registeredCollections(state).slice(0, MAX_REGISTERED) : []) {
+    // 3. collections that name a token on proof only: the PROVEN list, then the ones a known market trades (its
+    // register), for an item bought there. Each is fetched only when it can prove one of the tokens still open.
+    if (open.length > 0 && opts.proofs !== false && lists) {
+      const onProof = [...PROVEN]
+      for (const market of MARKETS) for (const c of (await registerOf(market, node)) ?? []) if (!onProof.includes(c)) onProof.push(c)
+      for (const contract of onProof) {
         if (open.length === 0) break
-        if (read.has(contract)) continue
+        if (read.has(contract) || !worthFetching(contract, open.map((h) => h.type))) continue
         const col = await collection(contract)
+        if (col !== undefined) noteFetched(contract, col)
         if (col) open = open.filter((h) => !(proves(col, h.type) && claim(h, col)))
       }
     }
@@ -485,7 +590,81 @@ export async function resolveNfts(net: { nodeWs: string; indexerUrl: string }, h
   writeJson(MEMO_KEY, Object.fromEntries(Object.entries(memo).filter(([t]) => heldTypes.has(t))))
   writeJson(MISS_KEY, Object.fromEntries(Object.entries(misses).filter(([t]) => heldTypes.has(t))))
   writeJson(CACHE_KEY, out)
+  flushSeen()
   return { nfts: out, more }
+}
+
+/**
+ * Names token types the wallet does not hold (any more): the single units its Activity shows coming and going.
+ * `mintedBy(type)`: contracts that a transaction which brought the token to this wallet called to MINT (may be empty).
+ * The rules are those of resolveNfts: a listed collection names whatever it holds a record for; a contract the token's
+ * own mint called names that token; a collection a known market trades names a token only on proof. What is found is
+ * remembered (seenNft). A type nobody could name is not asked about again for hours.
+ * Reads contract state from the node only, a bounded number of contracts per call.
+ */
+export async function identifyNfts(net: { nodeWs: string }, types: string[], mintedBy: (type: string) => string[] = () => []): Promise<void> {
+  const now = Date.now()
+  const unnamed = readJson<Record<string, number>>(UNNAMED_KEY, {})
+  let open = [...new Set(types.map((t) => t.toLowerCase()))].filter((t) => HEX64.test(t) && !KNOWN[t] && !seenMap().has(t) && !(unnamed[t] && now - unnamed[t] < MISS_RETRY_MS && mintedBy(t).length === 0))
+  if (open.length === 0) return
+  const node = nodeStates(net.nodeWs)
+  const read = new Map<string, Collection | null>()
+  let answered = true
+  /** null: read, and not a collection. undefined: no answer (or enough was read for one pass) */
+  const collection = async (contract: string): Promise<Collection | null | undefined> => {
+    if (read.has(contract)) return read.get(contract)
+    if (read.size >= MAX_CONTRACTS) { answered = false; return undefined }
+    const state = await node.get(contract)
+    if (state === null) { answered = false; return undefined }
+    const c = readCollection(contract, state)
+    read.set(contract, c)
+    return c
+  }
+  const name = (type: string, col: Collection): boolean => {
+    const r = col.records.get(type)
+    const count = col.supply.get(type)
+    if (!r || r.decimals !== undefined || (count !== undefined && count !== 1n)) return false
+    noteSeen(type, { name: r.name || 'Untitled', collection: col.name, contract: col.contract, ...(r.image ? { image: r.image } : {}) })
+    return true
+  }
+  try {
+    // 1. the contracts the tokens' own mints called
+    for (const t of [...open]) {
+      for (const contract of mintedBy(t).filter((c) => HEX64.test(c)).slice(0, 2)) {
+        const col = await collection(contract)
+        if (col && name(t, col)) { open = open.filter((x) => x !== t && !(provesIssued(col, x) && name(x, col))); break }
+      }
+    }
+    // 2. the listed collections
+    for (const l of LISTED) {
+      if (open.length === 0) break
+      const col = await collection(l.contract)
+      if (col) open = open.filter((t) => !name(t, col))
+    }
+    // 3. the PROVEN list, and what a known market trades: on proof only, each fetched only when it can prove one of them
+    if (open.length > 0) {
+      const onProof = [...PROVEN]
+      for (const market of MARKETS) {
+        const registered = await registerOf(market, node)
+        if (!registered) answered = false
+        for (const c of registered ?? []) if (!onProof.includes(c)) onProof.push(c)
+      }
+      for (const contract of onProof) {
+        if (open.length === 0) break
+        if (read.has(contract) || !worthFetching(contract, open)) continue
+        const col = await collection(contract)
+        if (col !== undefined) noteFetched(contract, col)
+        if (col) open = open.filter((t) => !(provesIssued(col, t) && name(t, col)))
+      }
+    }
+  } finally {
+    node.close()
+  }
+  // only a pass in which everything asked was answered may call a token unnamed
+  if (answered) { for (const t of open) unnamed[t] = now }
+  const fresh = Object.entries(unnamed).filter(([, at]) => now - at < MISS_RETRY_MS).slice(-900)
+  writeJson(UNNAMED_KEY, Object.fromEntries(fresh))
+  flushSeen()
 }
 
 // ---- pictures ----

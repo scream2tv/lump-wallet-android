@@ -10,8 +10,18 @@ const KEY = 'lump.dapp.activity.v1'
 const KEEP = 211
 
 export type DappPay = { type: string; value: string; lane: 'public' | 'private'; nft?: string; collection?: string }
-/** kind 'transaction': the wallet sent it. 'trade': an offer the site completed in a transaction of its own. */
-export type DappEntry = { at: number; origin: string; kind: 'transaction' | 'trade'; pays: DappPay[]; fee: string }
+/**
+ * How the transaction ended, when it did not simply go through:
+ *   'partial'      in a block, but its main part failed there: only the network fee was paid, nothing in `pays` left
+ *   'failed'       in a block and recorded as failed
+ *   'unconfirmed'  handed to the network and never seen in a block
+ */
+export type DappResult = 'partial' | 'failed' | 'unconfirmed'
+/**
+ * kind 'transaction': the wallet sent it. 'trade': an offer the site completed in a transaction of its own.
+ * `hash`: the transaction's hash (entries written before 2026-12-14 have none).
+ */
+export type DappEntry = { at: number; origin: string; kind: 'transaction' | 'trade'; pays: DappPay[]; fee: string; hash?: string; result?: DappResult }
 export type DappNote = Omit<DappEntry, 'at'>
 
 /** The amounts as the wallet shows them now (an NFT by its name: once it has left, the name could not be looked up). */
@@ -40,6 +50,17 @@ export function addDappEntry(note: DappNote, at = Date.now(), walletId?: string)
     localStorage.setItem(scoped(KEY, walletId), JSON.stringify([{ ...note, at }, ...listDappEntries(walletId)].slice(0, KEEP)))
   } catch { /* no room: the transaction itself is unaffected */ }
   listeners.forEach((fn) => { try { fn() } catch {} })
+}
+
+/** Writes down how an entry's transaction ended (see DappResult). True when an entry with that hash was there. */
+export function markDappEntry(hash: string, result: DappResult, walletId?: string): boolean {
+  const list = listDappEntries(walletId)
+  const e = list.find((x) => x.hash === hash)
+  if (!e || e.result === result) return !!e
+  e.result = result
+  try { localStorage.setItem(scoped(KEY, walletId), JSON.stringify(list)) } catch { /* no room */ }
+  listeners.forEach((fn) => { try { fn() } catch {} })
+  return true
 }
 
 /** A wallet's entries (that wallet is leaving the device). Each wallet has its own (core/scope.ts). */

@@ -46,9 +46,16 @@ export function parseAmount(text: string, decimals: number): bigint | null {
 /** Human-readable reason for a failed send. */
 export function sendErrorMessage(e: unknown): string {
   const msg = String((e as any)?.message ?? e)
+  // handed to the network and not seen in a block in time: it may still land, so nobody is told to send again
+  if (/not confirmed it yet/i.test(msg)) return 'Sent, but the network has not confirmed it yet. Check Activity before you send again.'
   if (/\b170\b|InvalidDustSpendProof/i.test(msg)) return 'Fee energy is not ready yet. Wait a minute and try again.'
   if (/insufficient|not enough|NotEnough/i.test(msg)) return 'Not enough balance or fee energy for this transfer.'
   if (/prov(e|ing)|proof server|6300/i.test(msg)) return 'The prover did not answer. Check Settings → Prover, then try again.'
   if (/ttl|expired/i.test(msg)) return 'The transaction expired before it was sent. Try again.'
+  // the node turned it away (core/sendWait.ts, SendRefused): nothing left the wallet
+  if (/Transaction submission error|Invalid Transaction/i.test(msg)) {
+    const code = /custom error: (\d+)/i.exec(msg)
+    return `The network did not take this transfer${code ? ` (error ${code[1]})` : ''}. Nothing was sent. Try again in a minute.`
+  }
   return msg.length > 160 ? msg.slice(0, 157) + '…' : msg
 }
