@@ -2,14 +2,15 @@
 // public record shows a purchase as "USDM left", and shows nothing of a transaction that moves only private coins (an
 // NFT put up for sale); this says which site it was for and what left the wallet, named as the wallet named it then.
 import type { Amount } from './host'
-import { loadCachedNfts } from '../core/nfts'
+import { loadCachedNfts, stakedByTicket } from '../core/nfts'
 
 import { scoped } from '../core/scope'
 
 const KEY = 'lump.dapp.activity.v1'
 const KEEP = 211
 
-export type DappPay = { type: string; value: string; lane: 'public' | 'private'; nft?: string; collection?: string }
+/** `nft`: the NFT that was paid. `ticket`: the staked NFT whose ticket was paid (handed in to unstake it). */
+export type DappPay = { type: string; value: string; lane: 'public' | 'private'; nft?: string; collection?: string; ticket?: string }
 /**
  * How the transaction ended, when it did not simply go through:
  *   'partial'      in a block, but its main part failed there: only the network fee was paid, nothing in `pays` left
@@ -30,7 +31,9 @@ export function describePays(pays: Amount[]): DappPay[] {
   try { nfts = loadCachedNfts() } catch { /* names are a nicety */ }
   return pays.map((a) => {
     const n = a.value === 1n ? nfts.find((x) => x.type === a.type && x.lane === a.lane) : undefined
-    return { type: a.type, value: String(a.value), lane: a.lane, ...(n ? { nft: n.name, collection: n.collection } : {}) }
+    let t: ReturnType<typeof stakedByTicket>
+    try { t = a.value === 1n && !n ? stakedByTicket(a.type) : undefined } catch { /* names are a nicety */ }
+    return { type: a.type, value: String(a.value), lane: a.lane, ...(n ? { nft: n.name, collection: n.collection } : t ? { ticket: t.name, collection: t.collection } : {}) }
   })
 }
 

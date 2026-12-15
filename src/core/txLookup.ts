@@ -134,6 +134,8 @@ export async function awaitTxFacts(indexerUrl: string, hash: string, tries = 5, 
 /** Contracts the wallet names, by their full address (the same addresses LumpTools labels): the app behind a call. */
 const APPS: Record<string, string> = {
   '68970fe177419f2dd91da1041778d897825511a370efb6cbb9187b95ceba732a': 'Midnight Station',
+  // its staking contract for Station 4 (core/nfts.ts STAKING)
+  ed31eb0d76ccca299824a24eda0cf0de330f37a7ae9a4ec8d2e42c2319f9a64a: 'Midnight Station',
   '8817b9905883e802334f14cb61ae6e0ecfe90834a7f7db5504c86fa6047382d2': 'Farmswap',
   f5e54919f180b6b6c6c80ec72ee5dfeb5eb98e717af4701a9d28da29b6d7aebd: 'Pulse',
   '65023744190a4fc7c8ac9a3dfbc8cfc28f63d2aaa431ceda1d88fdb9a096a6a1': 'USDM bridge',
@@ -141,7 +143,7 @@ const APPS: Record<string, string> = {
 /** The app a transaction used, when one of the contracts it called is a known one. */
 export const appOf = (calls: TxCall[]): string | null => { for (const c of calls) if (APPS[c.contract]) return APPS[c.contract]; return null }
 
-export type TxKind = 'mint' | 'buy' | 'list' | 'cancel' | 'swap' | 'stake' | 'unstake' | 'call'
+export type TxKind = 'mint' | 'buy' | 'list' | 'cancel' | 'swap' | 'stake' | 'unstake' | 'reward' | 'call'
 /** The plain kind of a transaction, from the entry points it called (names are the contracts' own; matched loosely). */
 export function kindOf(calls: TxCall[]): TxKind | null {
   if (calls.length === 0) return null
@@ -149,6 +151,7 @@ export function kindOf(calls: TxCall[]): TxKind | null {
   const has = (re: RegExp) => names.some((n) => re.test(n))
   if (has(/unstake|withdraw_stake/)) return 'unstake'
   if (has(/(^|_)stake/)) return 'stake'
+  if (has(/(^|_)reward/)) return 'reward'
   if (has(/swap|exchange/)) return 'swap'
   if (has(/(^|_)buy|purchase/)) return 'buy'
   if (has(/cancel|delist|unlist/)) return 'cancel'

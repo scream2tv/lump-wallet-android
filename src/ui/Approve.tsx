@@ -6,12 +6,13 @@ import { fmtUsd } from '../core/prices'
 import { TokenLogo } from './TokenLogo'
 import { siteName } from '../dapp/connections'
 import type { Amount, Ask } from '../dapp/host'
-import type { Nft } from '../core/nfts'
+import type { Nft, StakedNft } from '../core/nfts'
 
 /** Approval sheet for one dApp request. Module-level component: Home re-renders every second. */
-export function Approve({ ask, snap, priceFor, nfts, onAnswer }: { ask: Ask; snap: Snapshot; priceFor: (type: string) => number | null; nfts: Nft[]; onAnswer: (ok: boolean) => void }) {
+export function Approve({ ask, snap, priceFor, nfts, staked = [], onAnswer }: { ask: Ask; snap: Snapshot; priceFor: (type: string) => number | null; nfts: Nft[]; /** the NFTs the wallet has staked: a site that unstakes one takes its ticket */ staked?: StakedNft[]; onAnswer: (ok: boolean) => void }) {
   // an NFT the wallet holds is shown by its name, not as "0.000001" of a token nobody knows
   const nftOf = (a: Amount) => (a.value === 1n ? nfts.find((n) => n.type === a.type && n.lane === a.lane) : undefined)
+  const ticketOf = (a: Amount) => (a.value === 1n ? staked.find((n) => n.staked.ticket === a.type) : undefined)
   const [, tick] = useState(0)
   useEffect(() => { const t = setInterval(() => tick((n) => n + 1), 1_000); return () => clearInterval(t) }, [])
   // the sheet appears where the user was just tapping the dApp: arm the buttons only after a beat, so a tap the
@@ -46,8 +47,8 @@ export function Approve({ ask, snap, priceFor, nfts, onAnswer }: { ask: Ask; sna
         {ask.kind === 'balance' && (
           <div className="card" style={{ display: 'grid', gap: 11 }}>
             {/* an NFT handed to a site (a listing) is sent, not paid */}
-            <div className="tiny">{ask.pays.length > 0 && ask.pays.every((x) => nftOf(x)) ? 'You send' : 'You pay'}</div>
-            {ask.pays.map((a) => <AmountRow key={a.lane + a.type} a={a} priceFor={priceFor} nft={nftOf(a)} />)}
+            <div className="tiny">{ask.pays.length > 0 && ask.pays.every((x) => ticketOf(x)) ? 'You hand in' : ask.pays.length > 0 && ask.pays.every((x) => nftOf(x)) ? 'You send' : 'You pay'}</div>
+            {ask.pays.map((a) => <AmountRow key={a.lane + a.type} a={a} priceFor={priceFor} nft={nftOf(a)} ticket={ticketOf(a)} />)}
             {ask.pays.length === 0 && ask.complete && <div className="muted">No tokens leave your wallet</div>}
             {!ask.complete && <div className="err">Part of this transaction could not be read. The amount above may be incomplete; only approve if you trust this site.</div>}
             {ask.payFees && (
@@ -115,7 +116,13 @@ export function Approve({ ask, snap, priceFor, nfts, onAnswer }: { ask: Ask; sna
   )
 }
 
-function AmountRow({ a, priceFor, nft }: { a: Amount; priceFor: (type: string) => number | null; nft?: Nft }) {
+function AmountRow({ a, priceFor, nft, ticket }: { a: Amount; priceFor: (type: string) => number | null; nft?: Nft; ticket?: StakedNft }) {
+  // the ticket of an NFT the wallet has staked: handing it in is how that NFT is unstaked
+  if (ticket && !nft) return (
+    <div className="row spread" data-amount="ticket">
+      <span style={{ fontWeight: 600 }}>{ticket.name}<span className="tiny"> · staking ticket · {ticket.collection}</span></span>
+    </div>
+  )
   // the name the wallet's own NFT list shows for it (core/nfts.ts decides which contract may name a token)
   if (nft) return (
     <div className="row spread">

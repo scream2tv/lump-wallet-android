@@ -59,12 +59,13 @@ export function Home({ session, walletId, keys, onSwitch, onAdded, onLock, onRem
   }
   // its public address, for that list
   useEffect(() => { if (snap.unshieldedAddress) noteWalletAddress(walletId, snap.unshieldedAddress) }, [walletId, snap.unshieldedAddress])
-  const { nfts, hidden, toggleHidden } = useNfts(session, snap)
+  const { nfts, staked, hidden, toggleHidden } = useNfts(session, snap)
   // The wallet's picture: an NFT it holds, in place of the mark. It shows while the wallet holds that NFT, which is
   // known for sure only when the wallet is up to date; until then, what it knew last time counts.
   const [picture, setPicture] = useState(() => readPicture(walletId))
   useEffect(() => { setPicture(readPicture(walletId)); return onPictureChange(() => setPicture(readPicture(walletId))) }, [walletId])
-  const pictureHeld = !!picture && ((snap.balances.shielded.get(picture.type) ?? 0n) > 0n || (snap.balances.unshielded.get(picture.type) ?? 0n) > 0n)
+  // (an NFT the wallet has staked is still its own: the picture stays)
+  const pictureHeld = !!picture && ((snap.balances.shielded.get(picture.type) ?? 0n) > 0n || (snap.balances.unshielded.get(picture.type) ?? 0n) > 0n || staked.some((s) => s.type === picture.type))
   useEffect(() => { if (picture && snap.phase === 'ready' && picture.held !== pictureHeld) notePictureHeld(pictureHeld, walletId) }, [picture, pictureHeld, snap.phase, walletId])
   const shownPicture = picture && (snap.phase === 'ready' ? pictureHeld : picture.held) ? picture : null
   const setNftPicture = async (nft: Nft, urls: string[] | null) => {
@@ -77,10 +78,11 @@ export function Home({ session, walletId, keys, onSwitch, onAdded, onLock, onRem
   // the wallet's own Cardano address (same phrase): asked about often while its tab or the Fee energy screen shows, seldom otherwise
   const cardanoAddress = session.cardano?.address ?? ''
   const energy = useEnergy(cardanoAddress, snap.dustAddress, lane === 'cardano' || screen === 'fee' || screen === 'cardano-send', walletId)
-  const nftTypes = useMemo(() => new Set(nfts.map((n) => n.type)), [nfts])
+  // the token types that have their own place among the NFTs: the NFTs held, and the tickets of the ones staked
+  const nftTypes = useMemo(() => new Set([...nfts.map((n) => n.type), ...staked.map((s) => s.staked.ticket)]), [nfts, staked])
   // the NFT on show in the detail screen, and the screen it was opened from
   const [openNft, setOpenNft] = useState<{ type: string; from: 'home' | 'nfts' } | null>(null)
-  const shownNft = openNft ? nfts.find((n) => n.type === openNft.type) ?? null : null
+  const shownNft = openNft ? nfts.find((n) => n.type === openNft.type) ?? staked.find((n) => n.type === openNft.type) ?? null : null
   const showNft = (n: Nft, from: 'home' | 'nfts') => { setOpenNft({ type: n.type, from }); setScreen('nft') }
 
   // dApp connector: one host per unlocked session; its approval requests queue here and show as a sheet
@@ -99,7 +101,7 @@ export function Home({ session, walletId, keys, onSwitch, onAdded, onLock, onRem
     if (ok && c.ask.kind !== 'connect' && c.ask.kind !== 'sign' && !(await confirmUser('Approve this transaction'))) return
     c.answer(ok); setAsks((q) => q.filter((x) => x !== c))
   }
-  const sheet = current ? <Approve ask={current.ask} snap={snap} priceFor={priceFor} nfts={nfts} onAnswer={answer} /> : null
+  const sheet = current ? <Approve ask={current.ask} snap={snap} priceFor={priceFor} nfts={nfts} staked={staked} onAnswer={answer} /> : null
   // a short word goes quickly; a sentence stays long enough to be read
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(''), toast.length > 43 ? 5300 : 1700); return () => clearTimeout(t) }, [toast])
   // a long sync should not need a finger on the glass: the screen stays on until it is done
@@ -161,7 +163,7 @@ export function Home({ session, walletId, keys, onSwitch, onAdded, onLock, onRem
   if (screen === 'cardano-send') return <>{<CardanoSend session={session} energy={energy} priceFor={priceFor} onBack={back} onToast={setToast} />}{toastEl}</>
   if (screen === 'send') return <>{<Send session={session} snap={snap} priceFor={priceFor} onBack={back} onToast={setToast} skip={nftTypes} onFeeHelp={() => openFee()} />}{toastEl}</>
   if (screen === 'fee') return <>{<FeeEnergy key={feeStart ?? 'main'} session={session} snap={snap} energy={energy} start={feeStart} onSend={() => setScreen('cardano-send')} onBack={back} onToast={setToast} />}{toastEl}</>
-  if (screen === 'nfts') return <>{<Nfts nfts={nfts} hidden={hidden} onOpen={(n) => showNft(n, 'nfts')} onBack={back} />}{toastEl}</>
+  if (screen === 'nfts') return <>{<Nfts nfts={[...nfts, ...staked]} hidden={hidden} onOpen={(n) => showNft(n, 'nfts')} onBack={back} />}{toastEl}</>
   if (screen === 'nft' && shownNft) return <>{<NftDetail nft={shownNft} isHidden={hidden.has(shownNft.type)} isPicture={picture?.type === shownNft.type} onPicture={(urls) => setNftPicture(shownNft, urls)} onSend={() => setScreen('nft-send')} onToggleHidden={() => toggleHidden(shownNft.type)} onBack={() => setScreen(openNft?.from === 'nfts' ? 'nfts' : 'home')} onToast={setToast} />}{toastEl}</>
   // a sent NFT leaves the list: the Send flow keeps its own copy of what it is sending and ends on Home
   if (screen === 'nft-send' && openNft) return <>{<NftSend key={openNft.type} session={session} snap={snap} priceFor={priceFor} nft={shownNft} onBack={() => setScreen(shownNft ? 'nft' : 'home')} onToast={setToast} />}{toastEl}</>
@@ -216,7 +218,7 @@ export function Home({ session, walletId, keys, onSwitch, onAdded, onLock, onRem
         <button className={lane === 'cardano' ? 'on' : ''} onClick={() => setLane('cardano')}>Cardano</button>
       </div>
 
-      {lane !== 'cardano' && <NftStrip nfts={nfts.filter((n) => n.lane === lane && !hidden.has(n.type))} onOpen={(n) => showNft(n, 'home')} onAll={() => setScreen('nfts')} />}
+      {lane !== 'cardano' && <NftStrip nfts={[...nfts, ...staked].filter((n) => n.lane === lane && !hidden.has(n.type))} onOpen={(n) => showNft(n, 'home')} onAll={() => setScreen('nfts')} />}
 
       {/* what sits on the wallet's Cardano address, then the steps and its buttons */}
       {lane === 'cardano' && (

@@ -176,7 +176,7 @@ img.logo.site { border-radius: var(--radius-s); border-color: var(--line-2); bac
 .nft-grid { display: grid; gap: 9px; }
 .nft-grid.three { grid-template-columns: repeat(3, 1fr); }
 .nft-grid.two { grid-template-columns: repeat(2, 1fr); gap: 15px 11px; }
-.nft { display: grid; gap: 7px; text-align: left; min-width: 0; }
+.nft { display: grid; gap: 7px; text-align: left; min-width: 0; align-content: start; }
 .nft-pic { position: relative; aspect-ratio: 1; border-radius: var(--radius-s); overflow: hidden; background: linear-gradient(135deg, #161a24, #0c0e13); border: 1px solid var(--line); display: grid; place-items: center; }
 .nft-pic img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transition: opacity .19s; }
 .nft-letter { font-size: 29px; font-weight: 600; color: var(--fg-3); }

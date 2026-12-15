@@ -428,7 +428,7 @@ export function setHidden(type: string, hidden: boolean) {
   if (hidden) s.add(type); else s.delete(type)
   writeJson(HIDDEN_KEY, [...s])
 }
-export function forgetNfts() { for (const k of [MEMO_KEY, CACHE_KEY, HIDDEN_KEY, MISS_KEY, SEEN_KEY, UNNAMED_KEY, COLINFO_KEY, REGISTER_KEY, ...OLD_KEYS]) { try { localStorage.removeItem(k) } catch {} } }
+export function forgetNfts() { for (const k of [MEMO_KEY, CACHE_KEY, HIDDEN_KEY, MISS_KEY, SEEN_KEY, UNNAMED_KEY, COLINFO_KEY, REGISTER_KEY, STAKED_KEY, ...OLD_KEYS]) { try { localStorage.removeItem(k) } catch {} } stakedIndex = null }
 
 // ---- every NFT the wallet has been able to name, kept after the NFT has left ----
 // Activity says what came and went, and an NFT that was sold or sent on is no longer in the list above. So whatever a
@@ -464,6 +464,153 @@ function flushSeen() {
 }
 /** The name and picture the wallet knows for a token type that is or was an NFT, or undefined. */
 export const seenNft = (type: string): SeenNft | undefined => seenMap().get(type.toLowerCase())
+
+/** The name the wallet has seen a collection's NFTs under, from the collection contract's address; undefined when it has seen none. */
+export function collectionName(contract: string): string | undefined {
+  for (const n of seenMap().values()) if (n.contract === contract && n.collection) return n.collection
+  return undefined
+}
+
+// ---- STAKED NFTS (2026-12-14) ----
+// A staked NFT rests in a staking contract, and the wallet holds a TICKET in its place: one unit of a token that the
+// staking contract minted for that one stake. The contract's public state says which items are staked and since which
+// moment, and a ticket's type follows from the staking contract's address, the item's type and that moment
+// (stationTicketType). So for a ticket in the wallet, the wallet can tell which NFT it is for, and shows that NFT as
+// staked where it showed "1 item · not identified" before.
+// Only the staking contracts on this list are read. Any contract can write a state that says it holds somebody's NFT
+// and mint a token to match, so a ticket means something only when the contract it comes from is known to hold the
+// items: each one here is matched to its project, like a listed collection.
+export const STAKING: ReadonlyArray<{ contract: string; collection: string; app: string }> = [
+  // Station 4, staked at Midnight Station
+  { contract: 'ed31eb0d76ccca299824a24eda0cf0de330f37a7ae9a4ec8d2e42c2319f9a64a', collection: 'b515ac6fd2df6f8a5dd546296073c7d494aea6384cb87e28da2b45dee6fb38bc', app: 'Midnight Station' },
+]
+/** The staking contract at an address, when it is one this wallet reads. */
+export const stakingAt = (contract: string) => STAKING.find((s) => s.contract === contract)
+
+const TICKET_TAG = (() => { const b = new Uint8Array(32); b.set(new TextEncoder().encode('midnight-station:ticket:v1')); return b })()
+/**
+ * The token type of the ticket a staking contract gives for the stake of the item of type `item` whose moment is
+ * `since` (unix seconds): domain = SHA-256(pad32("midnight-station:ticket:v1") || item type || since as 32 bytes
+ * little-endian), type = the ledger's token type of that domain and the staking contract's address.
+ * test/staked.mjs checks it against values worked out by a staking contract's own compiled code.
+ */
+export function stationTicketType(staking: string, item: string, since: bigint): string {
+  const data = new Uint8Array(96)
+  data.set(TICKET_TAG)
+  data.set(fromHex(item), 32)
+  for (let i = 0, v = since; i < 8; i++, v >>= 8n) data[64 + i] = Number(v & 255n)
+  return String(ledger.rawTokenType(sha256(data), staking)).toLowerCase()
+}
+
+/** What a staking contract's state says: the collection it is for, and the moment of each stake (item type -> unix seconds). */
+export type StakingState = { collection: string; /** what is staked now */ staked: Map<string, bigint>; /** every item's first stake */ first: Map<string, bigint> }
+/**
+ * A staking contract's public state: field 0 is the collection's address, field 5 the items staked now and field 7
+ * every item's first stake (each a map: item type -> the address its staker named, and the stake's moment).
+ * Null when the state is not in that layout.
+ */
+export function readStaking(stateHex: string): StakingState | null {
+  try {
+    const cs = ledger.ContractState.deserialize(fromHex(stateHex)) as unknown as { data: { state?: ledger.StateValue } & ledger.StateValue }
+    const root = cs.data.state ?? cs.data
+    const top = root.type() === 'array' ? root.asArray() : undefined
+    if (!top || top.length !== 9 || top[0].type() !== 'cell') return null
+    const stakes = (v: ledger.StateValue): Map<string, bigint> | null => {
+      const m = v.type() === 'map' ? v.asMap() : undefined
+      if (!m) return null
+      const out = new Map<string, bigint>()
+      for (const key of m.keys()) {
+        const k = Uint8Array.from(key.value[0] ?? [])
+        const cell = m.get(key)
+        const a = cell?.type() === 'cell' ? cell.asCell().value.map((x) => Uint8Array.from(x)) : null
+        if (k.length > 32 || !a || a.length !== 2 || a[0].length > 32 || a[1].length > 8) return null
+        out.set(hex(k), num(a[1]))
+      }
+      return out
+    }
+    const staked = stakes(top[5]), first = stakes(top[7])
+    if (!staked || !first) return null
+    return { collection: hex(Uint8Array.from(top[0].asCell().value[0] ?? [])), staked, first }
+  } catch { return null }
+}
+
+/** An NFT the wallet has staked. `type` is the NFT's own token type; the wallet holds the ticket in its place. */
+export type StakedNft = Nft & { staked: { /** the staking contract */ contract: string; app: string; /** the token type the wallet holds */ ticket: string; /** ms epoch */ since: number } }
+const STAKED_KEY = 'lump.nft.staked.v1'
+type StakedMemo = { at: number; nfts: StakedNft[]; /** single units that were no ticket at that read */ others: string[] }
+export const loadCachedStaked = (): StakedNft[] => {
+  const v = readJson<StakedMemo | null>(STAKED_KEY, null)
+  return v && Array.isArray(v.nfts) ? v.nfts.filter((n) => n && HEX64.test(n.type) && HEX64.test(n.contract) && !!n.staked && HEX64.test(String(n.staked.ticket)) && HEX64.test(String(n.staked.contract))) : []
+}
+let stakedIndex: Map<string, StakedNft> | null = null
+const writeStaked = (m: StakedMemo) => { stakedIndex = null; writeJson(STAKED_KEY, m) }
+/** The staked NFT whose ticket a token type is, as far as the wallet has worked out for the tickets it holds. */
+export const stakedByTicket = (type: string): StakedNft | undefined => (stakedIndex ??= new Map(loadCachedStaked().map((n) => [n.staked.ticket, n]))).get(type.toLowerCase())
+/** The same, by the NFT's own token type: whether the wallet has that NFT staked now, and since when. */
+export const stakedItem = (type: string): StakedNft | undefined => { const t = type.toLowerCase(); void stakedByTicket(t); for (const n of stakedIndex!.values()) if (n.type === t) return n; return undefined }
+
+/**
+ * The NFTs behind the tickets among `open`: the single units the wallet holds that nothing else named.
+ * The listed staking contracts' state is read from the node when a unit turns up that was not there at the last read,
+ * and once a day otherwise (a reveal changes a staked NFT's name and picture); between reads nothing is asked of
+ * anyone. A staked NFT is named by its collection's own record, and only when its type proves that collection issued
+ * it. When the node does not answer, what was known last time stays.
+ */
+export async function resolveStaked(net: { nodeWs: string }, open: Array<{ type: string; lane: Lane }>): Promise<StakedNft[]> {
+  const memo = readJson<StakedMemo | null>(STAKED_KEY, null)
+  const laneOf = new Map(open.map((h) => [h.type, h.lane]))
+  const kept = loadCachedStaked().flatMap((n) => { const lane = laneOf.get(n.staked.ticket); return lane ? [{ ...n, lane }] : [] })
+  if (open.length === 0 || STAKING.length === 0) {
+    if (memo && (memo.nfts?.length || memo.others?.length)) writeStaked({ at: Date.now(), nfts: [], others: [] })
+    return []
+  }
+  const known = new Set([...kept.map((n) => n.staked.ticket), ...(Array.isArray(memo?.others) ? memo!.others : [])])
+  if (memo && Date.now() - memo.at < READABLE_MS && open.every((h) => known.has(h.type))) return kept
+  const node = nodeStates(net.nodeWs)
+  const out: StakedNft[] = []
+  let answered = true
+  try {
+    for (const s of STAKING) {
+      const state = await node.get(s.contract)
+      const st = state === null ? null : readStaking(state)
+      if (!st || st.collection !== s.collection) { answered = false; continue }
+      const mine: Array<{ item: string; since: bigint; ticket: string; lane: Lane }> = []
+      for (const [item, since] of st.staked) {
+        const ticket = stationTicketType(s.contract, item, since)
+        const lane = laneOf.get(ticket)
+        if (lane) mine.push({ item, since, ticket, lane })
+      }
+      if (mine.length === 0) continue
+      const proven = issuedBy(s.collection)
+      const colState = await node.get(s.collection)
+      const col = colState === null ? null : readCollection(s.collection, colState)
+      for (const m of mine) {
+        if (!proven.has(m.item)) continue
+        const staked = { contract: s.contract, app: s.app, ticket: m.ticket, since: Number(m.since) * 1000 }
+        const r = col?.records.get(m.item)
+        const old = kept.find((n) => n.staked.ticket === m.ticket)
+        if (col && r && r.decimals === undefined) {
+          noteSeen(m.item, { name: r.name || 'Untitled', collection: col.name, contract: s.collection, ...(r.image ? { image: r.image } : {}) })
+          out.push({ type: m.item, lane: m.lane, contract: s.collection, collection: col.name, name: r.name || 'Untitled', symbol: r.symbol, description: r.description, image: r.image, mediaType: r.mediaType, listed: listedSet.has(s.collection), staked })
+        } else if (old) out.push(old)
+        // the collection did not answer and the NFT is not known from before: asked again on the next pass
+        else answered = false
+      }
+    }
+  } finally {
+    node.close()
+  }
+  if (!answered) {
+    // what this pass did find is shown; the memo keeps its old time so the next pass reads again
+    const found = new Set(out.map((n) => n.staked.ticket))
+    return [...out, ...kept.filter((n) => !found.has(n.staked.ticket))]
+  }
+  out.sort((a, b) => a.collection.localeCompare(b.collection) || a.name.localeCompare(b.name, undefined, { numeric: true }))
+  const found = new Set(out.map((n) => n.staked.ticket))
+  writeStaked({ at: Date.now(), nfts: out, others: open.map((h) => h.type).filter((t) => !found.has(t)).slice(0, 211) })
+  flushSeen()
+  return out
+}
 
 /** Token types held in exactly one unit that are not a known coin: the only ones that can be NFTs. */
 export function candidates(unshielded: Map<string, bigint>, shielded: Map<string, bigint>): Array<{ type: string; lane: Lane }> {

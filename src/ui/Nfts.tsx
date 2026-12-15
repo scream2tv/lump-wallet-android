@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { WalletSession, Snapshot } from '../core/wallet'
 import { loadEndpoints } from '../core/net'
 import { watchActivity } from '../core/activity'
-import { candidates, isChecked, loadCachedNfts, loadHidden, pictureOf, resolveNfts, setHidden, type Nft } from '../core/nfts'
+import { candidates, isChecked, loadCachedNfts, loadCachedStaked, loadHidden, pictureOf, resolveNfts, resolveStaked, setHidden, stakedByTicket, type Nft, type StakedNft } from '../core/nfts'
 import { Header } from './Header'
 import { copyText } from './copy'
 
@@ -15,11 +15,13 @@ const FOLLOW_MS = 11_000, MAX_FOLLOWS = 7
 /**
  * The wallet's NFTs. Starts from what was known last time, then reads the chain: whenever the set of single-unit
  * tokens changes, and every couple of minutes after (a blind mint's picture arrives with its reveal).
+ * `staked`: the NFTs the wallet has staked, found by the tickets it holds in their place (core/nfts.ts).
  */
-export function useNfts(session: WalletSession, snap: Snapshot): { nfts: Nft[]; hidden: Set<string>; toggleHidden: (type: string) => void } {
+export function useNfts(session: WalletSession, snap: Snapshot): { nfts: Nft[]; staked: StakedNft[]; hidden: Set<string>; toggleHidden: (type: string) => void } {
   const held = useMemo(() => candidates(snap.balances.unshielded, snap.balances.shielded), [snap.balances])
   const key = held.map((h) => `${h.lane[1]}${h.type}`).sort().join(',')
   const [found, setFound] = useState<Nft[]>(loadCachedNfts)
+  const [stakedFound, setStakedFound] = useState<StakedNft[]>(loadCachedStaked)
   const [hidden, setHiddenState] = useState<Set<string>>(loadHidden)
   const heldRef = useRef(held)
   heldRef.current = held
@@ -27,12 +29,16 @@ export function useNfts(session: WalletSession, snap: Snapshot): { nfts: Nft[]; 
   const publicHints = useRef<{ address: string; byType: Map<string, string[]> } | null>(null)
 
   useEffect(() => {
-    if (!key) { setFound([]); return }
+    if (!key) { setFound([]); setStakedFound([]); return }
     let alive = true, follows = 0
     let follow: ReturnType<typeof setTimeout> | undefined
     const run = async () => {
       const net = loadEndpoints()
-      const now = heldRef.current
+      const all = heldRef.current
+      // A ticket the wallet already knows (the coin it holds in place of an NFT it staked) is no NFT to look for:
+      // left in, every pass would read the listed collections again for it, for as long as the NFT stays staked.
+      const tickets = all.filter((h) => h.lane === 'private' && !!stakedByTicket(h.type))
+      const now = all.filter((h) => !tickets.includes(h))
       const byType = new Map<string, string[]>()
       const add = (type: string, hash: string) => { const t = type.toLowerCase(); const l = byType.get(t) ?? []; if (!l.includes(hash)) l.unshift(hash); byType.set(t, l) }
       try {
@@ -44,6 +50,10 @@ export function useNfts(session: WalletSession, snap: Snapshot): { nfts: Nft[]; 
       for (const [t, hashes] of publicHints.current?.byType ?? []) for (const h of hashes) add(t, h)
       let r = await resolveNfts(net, now, (type) => byType.get(type) ?? [])
       if (alive) setFound(r.nfts)
+      // the private single units nothing named: the tickets among them stand for NFTs the wallet has staked
+      const named = new Set(r.nfts.map((n) => n.type))
+      const st = await resolveStaked(net, [...tickets, ...now.filter((h) => h.lane === 'private' && !named.has(h.type))]).catch(() => null)
+      if (alive && st) setStakedFound(st)
       // public single-unit tokens that are still unexplained: ask the indexer once per address which of the
       // address's transactions brought them in, then look again
       const address = session.snap.unshieldedAddress
@@ -66,8 +76,10 @@ export function useNfts(session: WalletSession, snap: Snapshot): { nfts: Nft[]; 
 
   // only what is still held, in the lane it is held in now
   const nfts = useMemo(() => found.flatMap((n) => { const h = held.find((x) => x.type === n.type); return h ? [{ ...n, lane: h.lane }] : [] }), [found, held])
+  // only those whose ticket is still in the wallet
+  const staked = useMemo(() => stakedFound.filter((s) => held.some((x) => x.type === s.staked.ticket)), [stakedFound, held])
   const toggleHidden = (type: string) => { setHidden(type, !hidden.has(type)); setHiddenState(loadHidden()) }
-  return { nfts, hidden, toggleHidden }
+  return { nfts, staked, hidden, toggleHidden }
 }
 
 /** Every public transaction that paid a token into `address`, by token type (newest first). Gives up after 19 s. */
@@ -127,6 +139,7 @@ function Tile({ nft, onOpen, caption }: { nft: Nft; onOpen: (n: Nft) => void; ca
     <button className="nft" onClick={() => onOpen(nft)} aria-label={nft.name}>
       <NftPicture nft={nft} />
       {caption && <span className="nft-name">{nft.name}</span>}
+      {caption && (nft as StakedNft).staked && <span className="tiny" data-staked>Staked</span>}
     </button>
   )
 }
@@ -147,8 +160,8 @@ export function NftStrip({ nfts, onOpen, onAll }: { nfts: Nft[]; onOpen: (n: Nft
   )
 }
 
-/** Gallery: both lanes, grouped by collection. Hidden NFTs sit behind a line at the bottom. */
-export function Nfts({ nfts, hidden, onOpen, onBack }: { nfts: Nft[]; hidden: Set<string>; onOpen: (n: Nft) => void; onBack: () => void }) {
+/** Gallery: both lanes, grouped by collection; a staked NFT is listed with its collection and says so. Hidden NFTs sit behind a line at the bottom. */
+export function Nfts({ nfts, hidden, onOpen, onBack }: { nfts: Array<Nft | StakedNft>; hidden: Set<string>; onOpen: (n: Nft) => void; onBack: () => void }) {
   const [showHidden, setShowHidden] = useState(false)
   const shown = nfts.filter((n) => showHidden || !hidden.has(n.type))
   const groups = useMemo(() => {
@@ -185,7 +198,7 @@ const shortHex = (h: string) => `${h.slice(0, 10)}…${h.slice(-6)}`
  * `isPicture`: this NFT is the wallet's picture. `onPicture`: make it the wallet's picture, from the addresses its
  * picture can be read at (best first), or stop using it (null).
  */
-export function NftDetail({ nft, isHidden, isPicture, onPicture, onSend, onToggleHidden, onBack, onToast }: { nft: Nft; isHidden: boolean; isPicture: boolean; onPicture: (urls: string[] | null) => Promise<void>; onSend: () => void; onToggleHidden: () => void; onBack: () => void; onToast: (m: string) => void }) {
+export function NftDetail({ nft, isHidden, isPicture, onPicture, onSend, onToggleHidden, onBack, onToast }: { nft: Nft | StakedNft; isHidden: boolean; isPicture: boolean; onPicture: (urls: string[] | null) => Promise<void>; onSend: () => void; onToggleHidden: () => void; onBack: () => void; onToast: (m: string) => void }) {
   const pic = useMemo(() => pictureOf(nft.image), [nft.image])
   const [allowWeb, setAllowWeb] = useState(false)
   // where a copy of the picture can be made from: never an ordinary web address the person has not chosen to load
@@ -196,6 +209,8 @@ export function NftDetail({ nft, isHidden, isPicture, onPicture, onSend, onToggl
     try { await onPicture(isPicture ? null : pictureUrls) } finally { setSetting(false) }
   }
   const copy = async (what: string, value: string) => onToast((await copyText(value)) ? `${what} copied` : 'Could not copy')
+  // staked: the NFT rests in a staking contract and the wallet holds its ticket; it is unstaked where it was staked
+  const staked = (nft as StakedNft).staked as StakedNft['staked'] | undefined
   return (
     <div className="screen">
       <Header title={nft.collection || 'NFT'} back={onBack} />
@@ -205,7 +220,8 @@ export function NftDetail({ nft, isHidden, isPicture, onPicture, onSend, onToggl
       )}
       <div>
         <div style={{ fontSize: 23, fontWeight: 700, letterSpacing: '-0.02em' }}>{nft.name}</div>
-        <div className="muted">{nft.collection || 'Unnamed collection'}{isChecked(nft.contract) ? <span className="nft-check"> ✓</span> : null} · {nft.lane === 'public' ? 'Public' : 'Private'}</div>
+        <div className="muted">{nft.collection || 'Unnamed collection'}{isChecked(nft.contract) ? <span className="nft-check"> ✓</span> : null} · {staked ? 'Staked' : nft.lane === 'public' ? 'Public' : 'Private'}</div>
+        {staked && <div className="tiny" data-staked-since style={{ marginTop: 5 }}>Staked at {staked.app} since {new Date(staked.since).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}. Unstake it there to send or sell it.</div>}
       </div>
       {nft.description && <div className="muted" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{nft.description}</div>}
       <div className="card" style={{ display: 'grid', gap: 13 }}>
@@ -236,7 +252,7 @@ export function NftDetail({ nft, isHidden, isPicture, onPicture, onSend, onToggl
       )}
       <div className="row">
         <button className="btn ghost" onClick={onToggleHidden}>{isHidden ? 'Unhide' : 'Hide'}</button>
-        <button className="btn" onClick={onSend}>Send</button>
+        {!staked && <button className="btn" onClick={onSend}>Send</button>}
       </div>
     </div>
   )
